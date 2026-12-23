@@ -543,12 +543,16 @@ def instance():
             ui.nav_panel(
                 "Dataset based",
                 ui.tags.br(),
-                ui.input_selectize(id="Dataset", label="Package dataset", multiple=False, width="80%", choices=dataset_choices, options={"dropdownParent": "body"},
+                ui.input_selectize(
+                    id="Dataset", label="Package dataset", multiple=False, width="80%", choices=dataset_choices, 
+                    options={"dropdownParent": "body", "searchField": ["label"], "placeholder": "Type to search datasets…"},
                     selected=restored_dataset,
                     guide=this, text="Lists example datasets grouped by their supplying Python package. Selecting one creates a preview; downstream data changes only after Commit Import is clicked."
                 ),
-                ui.input_text(id="DName", label="Short name", value=restored_input("DName", ""), guide=this, position="bottom",
-                    text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the chosen dataset name. Each of the importation styles has this field.')
+                ui.input_text(
+                    id="DName", label="Short name", value=restored_input("DName", ""), guide=this, position="bottom",
+                    text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the chosen dataset name. Each of the importation styles has this field.'
+                )
             )
         )
 
@@ -587,7 +591,9 @@ def instance():
                     ),
                     style="display: flex; align-items: center; gap: 1rem;",
                 ),
-                ui.input_selectize(id="OpenMLDataset", label="OpenML Dataset", multiple=False, options={"dropdownParent": "body"},
+                ui.input_selectize(
+                    id="OpenMLDataset", label="OpenML Dataset", multiple=False, 
+                    options={"dropdownParent": "body", "searchField": ["label"], "placeholder": "Type to search datasets…"},
                     choices= choices, selected=restored_input("OpenMLDataset"), width = "80%",
                     guide=this, text="Catalogue labels show ID, name, version, rows and columns. IDs identify a specific version. Names must identify a single active dataset. Large datasets may need substantial memory."
                 ),
@@ -608,12 +614,17 @@ def instance():
                 ui.nav_panel(
                     "UC Irvine",
                     ui.tags.a("Visit UC Irvine Site", href="https://archive.ics.uci.edu/datasets", target="_blank"),
-                    ui.input_selectize(id="UciDataset", label="UCI dataset", multiple=False, width="80%", choices=uci_choices, selected=restored_uci,
+                    ui.input_selectize(
+                        id="UciDataset", label="UCI dataset", multiple=False, width="80%", choices=uci_choices, selected=restored_uci,
+                        options={"dropdownParent": "body", "searchField": ["label"], "placeholder": "Type to search datasets…"},
                         guide=this, position="bottom",
-                        text='The UCI Machine Learning Repository is a collection of databases that are used by the machine learning community for the analysis of machine learning algorithms.'),
-                    ui.input_text(id="IName", label="Short name", value=restored_input("IName", ""),
+                        text='The UCI Machine Learning Repository is a collection of databases that are used by the machine learning community for the analysis of machine learning algorithms.'
+                    ),
+                    ui.input_text(
+                        id="IName", label="Short name", value=restored_input("IName", ""),
                         guide=this, position="bottom",
-                        text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the dataset ID. Each of the importation styles has this field.')
+                        text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the dataset ID. Each of the importation styles has this field.'
+                    )
                 )
             )
             available_tabs = {
