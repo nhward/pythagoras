@@ -1,14 +1,19 @@
+"""Import, preview and commit datasets from files and public catalogues."""
 from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import shutil
 import sys
+import tempfile
+import zipfile
 from collections.abc import Mapping
 from contextlib import redirect_stdout
 from pathlib import Path
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 if __name__ == "__main__":
     ROOT=Path(__file__).resolve().parent.parent
@@ -20,6 +25,7 @@ if __name__ == "__main__":
 
 import arff
 import geopandas as gpd
+import openml
 import pandas as pd
 import requests
 import seaborn
@@ -31,49 +37,162 @@ from card import Card
 from code_recording import recordable
 from faicons import icon_svg as icon
 from module import Module
+from openml.exceptions import PyOpenMLError
 from proxy_data import proxy_data as Pxy
+from shapely.errors import ShapelyError
 from shiny import reactive, render, req, ui
 from shiny.types import SilentException
 from ucimlrepo import fetch_ucirepo, list_available_datasets
+from ucimlrepo.fetch import DatasetNotFoundError
 
 import cards  # noqa: F401
 
-# TODO: cleanup exception handling
-# TODO: allow URL load to unzip zip files (unlikely to resolve multiple files except shp,shx,prj)
+# Source failures are user-facing; programming errors and reactive control flow
+# are left to the framework.
+IMPORT_ERRORS = (
+    OSError, ValueError, ImportError, EOFError, requests.RequestException, PyOpenMLError,
+    arff.ArffException, DatasetNotFoundError, ShapelyError, zipfile.BadZipFile,
+)
+FILE_EXTENSIONS = {
+    ".arff", ".csv", ".tsv", ".txt", ".xls", ".xlsx", ".parquet",
+    ".feather", ".json", ".geojson", ".gpkg", ".gml", ".kml", ".shp",
+    ".nc", ".grib", ".h5", ".hdf5",
+}
+
 
 @recordable
-def openml_catalogue(page=1):
-    """Retrieve a bounded page of active datasets without an OpenML dependency."""
-    page = max(1, int(page))
-    response = requests.get(
-        f"https://www.openml.org/api/v1/json/data/list/status/active/limit/100/offset/{(page - 1) * 100}",
-        timeout=30,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    if "error" in payload:
-        raise ValueError(payload["error"].get("message", "OpenML catalogue unavailable"))
-    rows = []
-    for item in payload.get("data", {}).get("dataset", []):
-        quality = {q["name"]: q.get("value") for q in item.get("quality", [])}
-        rows.append({"id": int(item["did"]), "name": item["name"],
-                     "version": item["version"],
-                     "rows": quality.get("NumberOfInstances", "?"),
-                     "columns": quality.get("NumberOfFeatures", "?")})
-    return pd.DataFrame(rows, columns=["id", "name", "version", "rows", "columns"])
+def read_import_file(path, sep=",", sheet=None, **kwargs):
+    """Read one dataset, resolving ZIP sidecars together in a temporary folder."""
+    path = os.fspath(path)
+    parsed = urlparse(path)
+    ext = Path(parsed.path).suffix.lower()
+    if ext == ".zip":
+        with tempfile.TemporaryDirectory(prefix="pythagoras-import-") as directory:
+            archive_path = path
+            if parsed.scheme in {"http", "https", "ftp", "file"}:
+                archive_path = Path(directory) / "download.zip"
+                with urlopen(path, timeout=30) as response, open(archive_path, "wb") as target:
+                    shutil.copyfileobj(response, target)
+            with zipfile.ZipFile(archive_path) as archive:
+                members = []
+                for member in archive.infolist():
+                    relative = Path(member.filename.replace("\\", "/"))
+                    if relative.is_absolute() or ".." in relative.parts:
+                        raise ValueError("ZIP archive contains an unsafe file path")
+                    if member.is_dir() or any(part.startswith(".") or part == "__MACOSX" for part in relative.parts):
+                        continue
+                    members.append((member, relative))
+                candidates = [relative for _, relative in members if relative.suffix.lower() in FILE_EXTENSIONS]
+                # Shapefile .dbf/.shx/.prj files are sidecars, not separate datasets.
+                if len(candidates) != 1:
+                    names = ", ".join(str(name) for name in candidates) or "none"
+                    raise ValueError(f"ZIP must contain exactly one supported dataset; found: {names}")
+                for member, relative in members:
+                    destination = Path(directory) / "contents" / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(member) as source, destination.open("wb") as target:
+                        shutil.copyfileobj(source, target)
+            return read_import_file(Path(directory) / "contents" / candidates[0], sep=sep, sheet=sheet, **kwargs)
+    if ext == ".arff":
+        with open(path, encoding="utf-8") as source:
+            data = arff.load(source)
+        frame = pd.DataFrame(data["data"], columns=[name for name, _ in data["attributes"]])
+    elif ext in {".csv", ".tsv", ".txt"}:
+        frame = pd.read_csv(path, sep=sep or ("\t" if ext == ".tsv" else ","), **kwargs)
+    elif ext in {".xls", ".xlsx"}:
+        frame = pd.read_excel(path, sheet_name=0 if sheet in (None, "") else sheet, **kwargs)
+    elif ext == ".parquet":
+        frame = pd.read_parquet(path, **kwargs)
+    elif ext == ".feather":
+        frame = pd.read_feather(path, **kwargs)
+    elif ext == ".json":
+        frame = pd.read_json(path, **kwargs)
+    elif ext in {".geojson", ".gpkg", ".gml", ".kml", ".shp"}:
+        return gpd.read_file(path, **kwargs)
+    elif ext in {".nc", ".grib", ".h5", ".hdf5"}:
+        with xr.open_dataset(path, **kwargs) as dataset:
+            return dataset.to_dataframe()
+    else:
+        raise ValueError(f"Unsupported file extension: {ext}")
+    if ext in {".arff", ".csv", ".tsv", ".txt"}:
+        columns = frame.select_dtypes(include=["object", "string"]).columns
+        frame[columns] = frame[columns].astype("string")
+    if "geometry" in frame.columns:
+        try:
+            return gpd.GeoDataFrame(frame, geometry=gpd.GeoSeries.from_wkt(frame["geometry"]))
+        except (ValueError, TypeError, ShapelyError):
+            # A regular column named geometry need not contain WKT.
+            pass
+    return frame
+
+
+@recordable
+def openml_catalogue():
+    """Let the OpenML client retrieve all active datasets and their properties."""
+    frame = openml.datasets.list_datasets(output_format="dataframe", status="active")
+    if frame.empty:
+        return {}
+    frame = frame.rename(columns={
+        "did": "id", "NumberOfInstances": "rows", "NumberOfFeatures": "columns",
+    })
+    for column in ("rows", "columns"):
+        if column not in frame:
+            frame[column] = None
+    # Round-trip through pandas JSON to convert NumPy scalars and NaN safely.
+    return json.loads(frame.set_index(frame["id"].astype(str)).to_json(orient="index"))
+
+
+OPENML_CATALOGUE_PATH = Path(__file__).resolve().parents[1] / "data" / "openml" / "data_catalogue.json"
+
+
+def cached_openml_catalogue():
+    """Read cached metadata keyed by dataset ID without doing network I/O."""
+    with OPENML_CATALOGUE_PATH.open(encoding="utf-8") as source:
+        catalogue = json.load(source)
+    if not isinstance(catalogue, dict) or any(
+        not isinstance(row, dict) or not {"id", "name", "version", "rows", "columns"} <= row.keys()
+        for row in catalogue.values()
+    ):
+        raise ValueError("Invalid cached OpenML catalogue")
+    return catalogue
+
+
+def openml_choices(catalogue):
+    def count(value):
+        return str(int(float(value))) if value is not None and pd.notna(value) and value != "?" else "?"
+    return {
+        str(key): f"{row['id']}: {row['name']} (v{count(row['version'])}; {count(row['rows'])} obs, {count(row['columns'])} cols)"
+        for key, row in catalogue.items()
+    }
+
+
+def save_openml_catalogue(catalogue):
+    """Replace the cache only after a complete successful download."""
+    OPENML_CATALOGUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=OPENML_CATALOGUE_PATH.parent) as directory:
+        temporary = Path(directory) / "catalogue.json"
+        temporary.write_text(json.dumps(catalogue, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(OPENML_CATALOGUE_PATH)
 
 
 @recordable
 def download_openml(dataset_id):
-    """Pin the exact OpenML version by ID and retain features and target."""
-    from sklearn.datasets import fetch_openml
-    dataset_id = int(dataset_id)
-    if dataset_id < 1:
-        raise ValueError("Choose a positive OpenML dataset ID")
-    result = fetch_openml(data_id=dataset_id, as_frame=True, parser="auto")
-    if not isinstance(result.frame, pd.DataFrame):
+    """Load an ID or unambiguous name, preserving targets and other attributes."""
+    identifier = str(dataset_id).strip()
+    if not identifier:
+        raise ValueError("Choose an OpenML dataset ID or name")
+    if identifier.isdecimal():
+        identifier = int(identifier)
+        if identifier < 1:
+            raise ValueError("Choose a positive OpenML dataset ID")
+    dataset = openml.datasets.get_dataset(identifier, download_data=False, error_if_multiple=True)
+    frame, _, _, _ = dataset.get_data(
+        dataset_format="dataframe", target=None,
+        include_row_id=True, include_ignore_attribute=True,
+    )
+    if not isinstance(frame, pd.DataFrame):
         raise TypeError("This OpenML dataset cannot be represented as a data frame")
-    return result.frame
+    return frame
 
 
 def capture_output(function, *args, **kwargs) -> str:
@@ -233,7 +352,7 @@ def instance():
         supported_inputs = {
             "Navset", "ServerFile", "LocalFilePath", "FName", "Dataset",
             "DName", "Url", "UName", "UciDataset", "IName", "Separator",
-            "Sheet", "OpenMLPage", "OpenMLDataset", "OName",
+            "Sheet", "OpenMLDataset", "OName",
         }
         unknown = set(inputs) - supported_inputs
         if unknown:
@@ -292,7 +411,7 @@ def instance():
                 return rd.data
             # if it didn't have .data for some reason, try to return rd itself
             return rd
-        except Exception as e:  # noqa: BLE001
+        except IMPORT_ERRORS as e:
             last_exc=e
         # 2) Try built-in statsmodels dataset modules (e.g., sm.datasets.co2)
         try:
@@ -320,7 +439,7 @@ def instance():
                 if hasattr(mod_obj, "load"):
                     loaded=mod_obj.load()
                     return getattr(loaded, "data", loaded)
-        except Exception as e:  # noqa: BLE001
+        except IMPORT_ERRORS as e:
             last_exc=e
         # Give a helpful message including the last exception
         raise ValueError(
@@ -389,7 +508,7 @@ def instance():
     def UciChoices():
         try:
             text=capture_output(list_available_datasets)
-        except:  # noqa: E722
+        except (OSError, ValueError, requests.RequestException):
             text=""
         names=[]
         for line in text.splitlines():
@@ -403,59 +522,83 @@ def instance():
         restored_dataset = restored_input("Dataset")
         if restored_dataset and not any(restored_dataset in choices for choices in dataset_choices.values()):
             dataset_choices["_______Saved selection_______"] = {restored_dataset: restored_dataset}
-        panels=[
+        panels=[]
+        panels.append(
+
             ui.nav_panel(
                 "File based",
                 ui.tags.br(),
                 ui.output_ui(id="FilePickerUI"),
                 ui.input_text(
-                    id="LocalFilePath", label=None, value=restored_input("LocalFilePath", "")
+                    id="LocalFilePath", label=None, value=restored_input("LocalFilePath", ""), width="80%"
                 ),
-                ui.input_text(id="FName", label="Short name", value=restored_input("FName", ""), guide=this, position="bottom", update_on="blur",
-                    text='This is how you choose to name the dataset. Keep this name short. By default it is initially populated with the file name. Each of the importation styles has this field.')
-            ),
+                ui.input_text(
+                    id="FName", label="Short name", value=restored_input("FName", ""), guide=this, position="bottom", update_on="blur",
+                    text='This is how you choose to name the dataset. Keep this name short. By default it is initially populated with the file name. Each of the importation styles has this field.'
+                )
+            )
+        )
+
+        panels.append(
             ui.nav_panel(
                 "Dataset based",
                 ui.tags.br(),
-                ui.input_selectize(id="Dataset", label="Package dataset", multiple=False, width="80%", choices=dataset_choices,
-                selected=restored_dataset,
-                guide=this, text="Lists example datasets grouped by their supplying Python package. Selecting one creates a preview; downstream data changes only after Commit Import is clicked."),
+                ui.input_selectize(id="Dataset", label="Package dataset", multiple=False, width="80%", choices=dataset_choices, options={"dropdownParent": "body"},
+                    selected=restored_dataset,
+                    guide=this, text="Lists example datasets grouped by their supplying Python package. Selecting one creates a preview; downstream data changes only after Commit Import is clicked."
+                ),
                 ui.input_text(id="DName", label="Short name", value=restored_input("DName", ""), guide=this, position="bottom",
                     text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the chosen dataset name. Each of the importation styles has this field.')
-            ),
+            )
+        )
+
+        panels.append(
             ui.nav_panel(
                 "Web based",
                 ui.tags.br(),
-                ui.input_text(id="Url", label="Url", width="100%", value=restored_input("Url", "https://raw.githubusercontent.com/mwaskom/seaborn-data/master/titanic.csv"),
+                ui.input_text(
+                    id="Url", label="Url", width="80%", value=restored_input("Url", "https://raw.githubusercontent.com/mwaskom/seaborn-data/master/titanic.csv"),
                     placeholder="http://, https://, ftp://, ftps://, or file://", update_on="blur",
                     guide=this, position="bottom",
-                    text='This text box is for the entry of a valid URL of a data file. Allowed protocols include http://, https://, ftp://, ftps://, and file://\n The field will shake if the URL is invalid.'),
-                ui.input_text(id="UName", label="Short name", value=restored_input("UName", ""),
+                    text='This text box is for the entry of a valid URL of a data file. Allowed protocols include http://, https://, ftp://, ftps://, and file://\n The field will shake if the URL is invalid.'
+                ),
+                ui.input_text(
+                    id="UName", label="Short name", value=restored_input("UName", ""), width="80%",
                     guide=this, position="bottom",
-                    text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the base URL. Each of the importation styles has this field.')
+                    text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the base URL. Each of the importation styles has this field.'
+                )
             )
-        ]
-        panels.append(ui.nav_panel(
-            "OpenML",
-            # Keep this longer form in normal document flow. Fill-item wrappers
-            # otherwise shrink below their controls and overlap in compact cards.
-            ui.div(
-                ui.tags.a("Browse OpenML", href="https://www.openml.org/search?type=data", target="_blank"),
-                ui.input_numeric("OpenMLPage", label="Catalogue page (100 datasets per page)",
-                                 value=restored_input("OpenMLPage", 1), min=1, step=1),
-                ui.input_action_button("OpenMLBrowse", label="Load catalogue page", guide=this,
-                    text="Load a page of active OpenML datasets. Search the selection within that page, or enter an exact dataset ID from the OpenML website."),
-                ui.input_selectize("OpenMLDataset", label="Dataset (or enter an exact ID)",
-                    choices={str(restored_input("OpenMLDataset")): str(restored_input("OpenMLDataset"))} if restored_input("OpenMLDataset") else {},
-                    selected=restored_input("OpenMLDataset"), options={"create": True},
-                    guide=this, text="Catalogue labels show dataset ID, name, version, rows and columns. IDs identify a specific version. Large datasets may need substantial memory."),
-                ui.input_action_button("OpenMLDownload", label="Download preview", guide=this,
-                    text="Download the selected dataset, including its target column. Inspect the flip side, then Commit Import. All columns initially have Predictor roles."),
-                ui.input_text("OName", label="Short name", value=restored_input("OName", "openml")),
-                ui.output_ui("OpenMLStatus"),
-                class_="card-scroll-content",
-            ),
-        ))
+        )
+
+        try:
+            choices = openml_choices(cached_openml_catalogue())
+        except (OSError, ValueError):
+            choices = {}
+        restored = restored_input("OpenMLDataset")
+        if restored:
+            choices.setdefault(str(restored), str(restored))
+        panels.append(
+            ui.nav_panel(
+                "OpenML",
+                ui.div(
+                    ui.tags.a("Visit OpenML Site", href="https://www.openml.org/search?type=data", target="_blank"),
+                    ui.input_action_button(id="ReloadML", label="Reload catalogue", width = "150px", class_="btn btn-sm btn-primary",
+                        guide=this, text="Reload OpenML dataset names and identifiers ."
+                    ),
+                    style="display: flex; align-items: center; gap: 1rem;",
+                ),
+                ui.input_selectize(id="OpenMLDataset", label="OpenML Dataset", multiple=False, options={"dropdownParent": "body"},
+                    choices= choices, selected=restored_input("OpenMLDataset"), width = "80%",
+                    guide=this, text="Catalogue labels show ID, name, version, rows and columns. IDs identify a specific version. Names must identify a single active dataset. Large datasets may need substantial memory."
+                ),
+                ui.input_text(
+                    id="OName", label="Short name", value=restored_input("OName", "openml"),
+                    guide=this, position="bottom",
+                    text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the dataset ID. Each of the importation styles has this field.'
+                )
+            )
+        )
+
         if not Module.IS_SHINYLIVE:
             uci_choices = UciChoices()
             restored_uci = restored_input("UciDataset")
@@ -464,7 +607,7 @@ def instance():
             panels.append(
                 ui.nav_panel(
                     "UC Irvine",
-                    ui.tags.a("Visit Official Site", href="https://archive.ics.uci.edu/datasets", target="_blank"),
+                    ui.tags.a("Visit UC Irvine Site", href="https://archive.ics.uci.edu/datasets", target="_blank"),
                     ui.input_selectize(id="UciDataset", label="UCI dataset", multiple=False, width="80%", choices=uci_choices, selected=restored_uci,
                         guide=this, position="bottom",
                         text='The UCI Machine Learning Repository is a collection of databases that are used by the machine learning community for the analysis of machine learning algorithms.'),
@@ -473,14 +616,18 @@ def instance():
                         text='This is how you choose to name the dataset. Keep this name short. By default, it is initially populated with the dataset ID. Each of the importation styles has this field.')
                 )
             )
+            available_tabs = {
+                "File based", "Dataset based", "Web based", "OpenML", "UC Irvine"
+            }
+        else:
+            available_tabs = {
+                "File based", "Dataset based", "Web based", "OpenML"
+            }
+
         restored_tab = restored_input("Navset", "File based")
-        available_tabs = {
-            "File based", "Dataset based", "Web based", "UC Irvine", "OpenML"
-        }
-        if Module.IS_SHINYLIVE:
-            available_tabs.remove("UC Irvine")
         if restored_tab not in available_tabs:
             restored_tab = "File based"
+
         return ui.navset_bar(
             *panels,
             id='Navset',
@@ -493,7 +640,7 @@ def instance():
                 class_="nominal-navbar",
             )
         )
-    
+
     this.front=front
 
     def back():
@@ -505,7 +652,7 @@ def instance():
                 text="This summary shows information specific to diferent classes of data. It is available even before the data has been committed."
             )
         )
-    
+
     this.back=back
 
     def footer():
@@ -557,48 +704,80 @@ def instance():
             "last_committed_tab"
         )
         LastCommittedTab=reactive.Value(restored_committed_tab)
-
-        @this.extended_task
-        @this.record_context
-        async def OpenMLCatalogueTask(page):
-            try:
-                return await asyncio.to_thread(openml_catalogue, page), None
-            except Exception as error:  # noqa: BLE001
-                return None, str(error)
+        OpenMLCatalogue = reactive.Value({})
 
         @this.extended_task
         @this.record_context
         async def OpenMLDownloadTask(dataset_id):
             try:
                 return dataset_id, await asyncio.to_thread(download_openml, dataset_id), None
-            except Exception as error:  # noqa: BLE001
+            except IMPORT_ERRORS as error:
                 return dataset_id, None, str(error)
 
-        @this.reactable(triggers=[lambda: input.OpenMLBrowse()])
-        @this.record_context
-        def BrowseOpenML():
-            OpenMLCatalogueTask.cancel()
-            OpenMLCatalogueTask.invoke(input.OpenMLPage())
+        async def ReloadML():
+            """Download all active catalogue pages and atomically cache metadata."""
+            notice = ui.notification_show("Loading the OpenML catalogue…", duration=None, type="message")
+            try:
+                catalogue = await asyncio.to_thread(openml_catalogue)
+                await asyncio.to_thread(save_openml_catalogue, catalogue)
+                ui.notification_show(f"Saved {len(catalogue):,} OpenML catalogue entries.", type="message")
+                return catalogue
+            finally:
+                ui.notification_remove(notice)
 
-        @reactive.effect
-        @this.record_context
-        def UpdateOpenMLCatalogue():
-            frame, error = OpenMLCatalogueTask.result()
-            if error:
-                return
-            choices = {str(row.id): f"{row.id}: {row.name} (v{row.version}; {row.rows} rows, {row.columns} columns)"
-                       for row in frame.itertuples(index=False)}
+        async def readOpenML():
+            try:
+                return await asyncio.to_thread(cached_openml_catalogue)
+            except (FileNotFoundError, ValueError):
+                return await ReloadML()
+
+        def update_openml_choices(catalogue):
+            OpenMLCatalogue.set(catalogue)
+            choices = openml_choices(catalogue)
             with reactive.isolate():
                 selected = input.OpenMLDataset()
             if selected:
                 choices.setdefault(str(selected), str(selected))
             ui.update_selectize("OpenMLDataset", choices=choices, selected=selected)
 
-        @this.reactable(triggers=[lambda: input.OpenMLDownload()])
+        @this.reactable(triggers=[input.ReloadML])
         @this.record_context
+        async def ReloadOpenMLCatalogue():
+            try:
+                update_openml_choices(await ReloadML())
+            except IMPORT_ERRORS as error:
+                ui.notification_show(f"Could not reload OpenML catalogue: {error}", type="error", duration=None)
+
+        @this.reactable()
+        @this.record_context
+        async def InitialiseOpenMLCatalogue():
+            try:
+                update_openml_choices(await readOpenML())
+            except IMPORT_ERRORS as error:
+                ui.notification_show(f"Could not load OpenML catalogue: {error}. Use Reload catalogue to retry.", type="error", duration=None)
+
+        @this.reactable()
+        @this.record_context
+        def OpenMLName():
+            selected = str(input.OpenMLDataset() or "").strip()
+            req(selected)
+            if (
+                preserve_restored_name["OpenMLDataset"]
+                and selected == str(restored_inputs.get("OpenMLDataset"))
+            ):
+                return
+            preserve_restored_name["OpenMLDataset"] = False
+            row = OpenMLCatalogue().get(selected)
+            if row:
+                ui.update_text("OName", value=row["name"].strip().lower())
+            elif not selected.isdecimal():
+                ui.update_text("OName", value=selected.lower())
+
+        @this.reactable(triggers=[input.OpenMLDataset])
         def DownloadOpenML():
+            req(input.OpenMLDataset())
             OpenMLDownloadTask.cancel()
-            OpenMLDownloadTask.invoke(str(input.OpenMLDataset() or ""))
+            OpenMLDownloadTask.invoke(str(input.OpenMLDataset()))
 
         def openml_preview():
             try:
@@ -611,25 +790,6 @@ def instance():
                 return None
             return frame
 
-        @output
-        @render.ui
-        @this.record_context
-        def OpenMLStatus():
-            messages = []
-            try:
-                frame, error = OpenMLCatalogueTask.result()
-                messages.append(error or f"Catalogue: {len(frame)} datasets on this page.")
-            except SilentException:
-                if OpenMLCatalogueTask.status() == "running":
-                    messages.append("Loading catalogue…")
-            try:
-                dataset_id, frame, error = OpenMLDownloadTask.result()
-                if dataset_id == str(input.OpenMLDataset() or ""):
-                    messages.append(error or f"Dataset {dataset_id}: {len(frame)} rows downloaded.")
-            except SilentException:
-                if OpenMLDownloadTask.status() == "running":
-                    messages.append("Downloading preview…")
-            return ui.help_text(" ".join(messages))
 
         @output
         @render.ui
@@ -649,6 +809,7 @@ def instance():
                         title="Choose a local file",
                         a11y="sem",
                     ),
+                    width="80%",
                     class_="btn btn-primary btn-sm mb-2",
                 )
             return ui.input_file(
@@ -735,7 +896,6 @@ def instance():
                     "IName": (
                         None if Module.IS_SHINYLIVE else input.IName()
                     ),
-                    "OpenMLPage": input.OpenMLPage(),
                     "OpenMLDataset": input.OpenMLDataset(),
                     "OName": input.OName(),
                     "Separator": input.Separator(),
@@ -776,9 +936,9 @@ def instance():
             file=file0["datapath"]
             if not os.path.isfile(file):
                 return None
-            return file            
+            return file
 
-        
+
 
         def dict_to_html(d):
             html="<ul style='margin:0;padding-left:1em;'>"
@@ -791,66 +951,8 @@ def instance():
             return html
 
         @this.record_code
-        def read_file(path, sep=",", sheet=None , **kwargs):
-            """Dispatch a file source to its format-specific reader."""
-            ext=os.path.splitext(path)[1].lower()
-            if ext in [".arff"]:
-                with open(path, encoding="utf-8") as file:
-                    df = arff.load(file)
-                df = pd.DataFrame(df["data"], columns=[name for name, _ in df["attributes"]])
-                object_cols = df.select_dtypes(include=["object", "string"]).columns
-                df[object_cols] = df[object_cols].astype("string")
-                if "geometry" in df.columns:
-                    try:
-                        return gpd.GeoDataFrame(df, geometry=gpd.GeoSeries.from_wkt(df["geometry"]))
-                    except Exception as e:
-                        this.log.warning(e, exc_info=1)
-                return df
-
-            if ext in [".csv", ".tsv", ".txt"]:
-                df=pd.read_csv(
-                    path,
-                    sep=sep or ("\t" if ext == ".tsv" else ","),
-                    **kwargs
-                )
-                object_cols = df.select_dtypes(include=["object", "string"]).columns
-                df[object_cols] = df[object_cols].astype("string")
-                if "geometry" in df.columns:
-                    try:
-                        return gpd.GeoDataFrame(df, geometry=gpd.GeoSeries.from_wkt(df["geometry"]))
-                    except Exception as e:
-                        this.log.warning(e, exc_info=1)
-                return df
-            elif ext in [".xls", ".xlsx"]:
-                df=pd.read_excel(path, sheet_name=sheet, **kwargs)
-                if "geometry" in df.columns:
-                    try:
-                        return gpd.GeoDataFrame(df, geometry=gpd.GeoSeries.from_wkt(df["geometry"]))
-                    except Exception as e:
-                        this.log.warning(e, exc_info=1)
-                return df
-            elif ext in [".parquet"]:
-                df=pd.read_parquet(path, **kwargs)
-                if "geometry" in df.columns:
-                    try:
-                        return gpd.GeoDataFrame(df, geometry=gpd.GeoSeries.from_wkt(df["geometry"]))
-                    except Exception as e:
-                        this.log.warning(e, exc_info=1)
-                return df
-            elif ext in [".feather"]:
-                return pd.read_feather(path, **kwargs)
-            elif ext in [".json"]:
-                return pd.read_json(path, **kwargs)
-            elif ext in [".geojson", ".gpkg", ".gml", ".kml"]:
-                return gpd.read_file(path, **kwargs)
-            elif ext in [".nc", ".grib", ".h5", ".hdf5"]:
-                d=xr.open_dataset(path, **kwargs)
-                try:
-                    return d.to_dataframe()
-                except Exception as e:
-                    this.log.warning(e, exc_info=1)
-                return d
-            raise ValueError(f"Unsupported file extension: {ext}")
+        def read_file(path, sep=",", sheet=None, **kwargs):
+            return read_import_file(path, sep=sep, sheet=sheet, **kwargs)
 
         @this.record_code
         def _load_uci(name):
@@ -922,7 +1024,7 @@ def instance():
                 rows.append({"Property" : "Distinct Data Types", "Value" : df.dtypes.nunique()})
                 table1=pd.DataFrame(rows)
                 # High-level info
-                hl_html="<h4>Dataset info:</h4>" + table1.to_html(index=False, escape=False, border=False, 
+                hl_html="<h4>Dataset info:</h4>" + table1.to_html(index=False, escape=False, border=False,
                     classes="table table-hover table-striped" + table_size
                 )
                 # Memory usage
@@ -954,23 +1056,23 @@ def instance():
                     rows.append(row)
                 summary=pd.DataFrame(rows)
                 table_html="<h4>Variables:</h4>" + summary.to_html(
-                    index=False, 
-                    escape=True, 
-                    border=False, 
-                    max_rows=100, 
+                    index=False,
+                    escape=True,
+                    border=False,
+                    max_rows=100,
                     classes="table table-hover table-striped" + table_size
                 )
                 # Category summary
-                # cat_cols=df.select_dtypes(include=['object', 'str', 'category'])  Shinylive does not like this line 
+                # cat_cols=df.select_dtypes(include=['object', 'str', 'category'])  Shinylive does not like this line
                 cat_cols=df.select_dtypes(include=['object', 'string', 'category'])
                 if cat_cols.empty:
                     cat_html=""
                 else:
                     df=pd.DataFrame(cat_cols.describe().T)
                     cat_html="<h4>Categories:</h4>" + df.to_html(
-                        index=True, 
-                        escape=True, 
-                        border=False, 
+                        index=True,
+                        escape=True,
+                        border=False,
                         classes="table table-hover table-striped" + table_size
                     )
                 return table_html + cat_html
@@ -989,10 +1091,10 @@ def instance():
                 rows.append({"Property" : "Bounds", "Value" : df.total_bounds})
                 summary=pd.DataFrame(rows)
                 return "<h4>Geometry:</h4>" + summary.to_html(
-                    index=False, 
-                    escape=True, 
-                    border=False, 
-                    max_rows=100, 
+                    index=False,
+                    escape=True,
+                    border=False,
+                    max_rows=100,
                     classes="table table-hover table-striped" + table_size
                 )
 
@@ -1022,16 +1124,16 @@ def instance():
                     # for k, v in data.attrs.items():
                     #     attr_html=attr_html +(f"{k.capitalize()}: {v}<br>")
                 return table1.to_html(
-                    index=False, 
-                    escape=False, 
-                    border=False, 
-                    max_rows=100, 
+                    index=False,
+                    escape=False,
+                    border=False,
+                    max_rows=100,
                     classes="table table-hover table-striped" + table_size
                 ) + "<h4>Variables:</h4>" + table2.to_html(
-                    index=False, 
-                    escape=False, 
-                    border=False, 
-                    max_rows=100, 
+                    index=False,
+                    escape=False,
+                    border=False,
+                    max_rows=100,
                     classes="table table-hover table-striped" + table_size
                 ) + attr_html
 
@@ -1062,11 +1164,13 @@ def instance():
             # --- pandas.DataFrame or geopandas.GeoDataFrame ---
             if hasattr(data, "shape") and not hasattr(data, "dims"):
                 rows, cols=data.shape
-                type_name=type(data).__name__
+                # type_name=type(data).__name__
                 if max_rows and rows == max_rows:
-                    return f"({type_name}: Obs limited to first {rows}, Vars = {cols})"
+                    # return f"({type_name}: Obs limited to first {rows}, Vars = {cols})"
+                    return f"(Obs limited to first {rows}, Vars = {cols})"
                 else:
-                    return f"({type_name}: Obs = {rows}, Vars = {cols})"
+                    # return f"({type_name}: Obs = {rows}, Vars = {cols})"
+                    return f"(Obs = {rows}, Vars = {cols})"
             # --- xarray.Dataset ---
             elif hasattr(data, "dims"):
                 # xarray.Dataset.dims is a mapping: {'time': 2920, 'lat': 25, 'lon': 53}
@@ -1082,6 +1186,7 @@ def instance():
                 return f"({type(data).__name__}: shape unknown)"
 
         preserve_restored_name = {
+            "OpenMLDataset": bool(restored_inputs.get("OpenMLDataset")),
             "Dataset": bool(restored_inputs.get("Dataset")),
             "Url": bool(restored_inputs.get("Url")),
             "UciDataset": bool(restored_inputs.get("UciDataset")),
@@ -1104,7 +1209,7 @@ def instance():
                 return
             try:
                 filename=await choose_local_file(Path.home())
-            except Exception as error:
+            except (OSError, RuntimeError) as error:
                 this.log.warning(
                     "Could not open the native file picker: %s",
                     error,
@@ -1150,7 +1255,7 @@ def instance():
             preserve_restored_name["UciDataset"] = False
             ui.update_text(id="IName", value=input.UciDataset())
 
-                
+
         @this.reactable(calc=True)
         @this.settle(seconds=2)
         @this.record_context
@@ -1183,116 +1288,194 @@ def instance():
             except requests.RequestException:
                 return False
 
+
         #### Check ----
         @output
         @render.ui
         @this.record_context
         async def Check():
             if input.Navset() == "OpenML":
-                data = openml_preview()
-                butt_disabled = data is None or not input.OName().strip()
-                message = ui.span("Download a preview to enable import" if data is None else f"OpenML import ready: {size_text(data)}")
+                id = "OpenMLDataset"
+                type = "Select"
+                title = "OpenML dataset"
+                field = input.OpenMLDataset().strip()
+                name = input.OName().strip()
             elif input.Navset() == "Web based":
-                butt_disabled=input.UName().strip() == "" 
-                if Url().strip() == "":
-                    message=ui.span("No URL supplied", class_="text-center text-warning")
-                    butt_disabled=True
-                else:
-                    ok=url_exists(Url())
-                    if ok is None:
-                        butt_disabled=True
-                        message=ui.span("No internet connectivity", class_="text-center text-warning")
-                    elif not ok:
-                        message=ui.span("The URL is not valid", class_="text-center text-danger")
-                        await session.send_custom_message("animate", {"id" : session.ns("Url"), "animation" : "shakeX", "delay" : 500})
-                        butt_disabled=True
-                    else:
-                        try:
-                            d=GetPxyData()
-                            d.name=Url()
-                            text=size_text(GetData())
-                            if CommittedData() == d:
-                                message=ui.span("Web import successful ", text, class_="text-center text-success")
-                            else:
-                                message=ui.span("Web import ready ", text, class_="text-center text-primary")
-                                await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
-                        except SilentException:
-                            message=""
-                        except Exception as e:  # noqa: BLE001
-                            message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
-                            butt_disabled=True
+                id = "URL"
+                type = "Enter"
+                title = "URL"
+                field = Url().strip()
+                ok=url_exists(field)
+                if ok is None:
+                    ui.update_action_button(id="Commit", label="Commit Import", disabled=True)
+                    return ui.span("No internet connectivity", class_="text-center text-danger")
+                elif not ok:
+                    ui.update_action_button(id="Commit", label="Commit Import", disabled=True)
+                    await session.send_custom_message("animate", {"id" : session.ns(id), "animation" : "shakeX", "delay" : 500})
+                    return ui.span("The URL is not valid", class_="text-center text-danger")
+                name = input.UName().strip()
             elif input.Navset() == "File based":
-                butt_disabled=input.FName().strip() == "" 
-                try:
-                    d=GetPxyData()
-                    if d is None:
-                        message=ui.span("No file supplied yet", class_="text-center text-warning")
-                        butt_disabled=True
-                    else:
-                        d.name=input.FName()
-                        text=size_text(GetData())
-                        if CommittedData() == d:
-                            message=ui.span("File import successful ", text, class_="text-center text-success")
-                        else:
-                            message=ui.span("File import ready ", text, class_="text-center text-primary")
-                            await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
-                except Exception as e:  # noqa: BLE001
-                    message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
-                    butt_disabled=True
+                id = "LocalFilePath"
+                type = "Select"
+                title = "File dataset"
+                field = input.LocalFilePath().strip()
+                name = input.FName().strip()
             elif input.Navset() == "Dataset based":
-                butt_disabled=input.DName().strip() == "" 
-                if input.Dataset() is None:
-                    message=ui.span("No dataset selected", class_="text-center text-warning")
-                    butt_disabled=True
-                else:
-                    try:
-                        d=GetPxyData()
-                        if d is None:
-                            message=ui.span("No dataset chosen yet", class_="text-center text-warning")
-                            butt_disabled=True
-                        else:
-                            d.name=input.DName()
-                            text=size_text(GetData())
-                            if CommittedData() == d:
-                                message=ui.span("Dataset import successful ", text, class_="text-center text-success")
-                            else:
-                                message=ui.span("Dataset import ready ", text, class_="text-center text-primary")
-                                await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
-                    except SilentException:
-                        message=""
-                        butt_disabled=True
-
-                    except Exception as e:  # noqa: BLE001
-                        message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
-                        butt_disabled=True
+                id = "Dataset"
+                type = "Select"
+                title = "Package dataset"
+                field = input.Dataset()
+                name = input.DName().strip()
             elif input.Navset() == "UC Irvine":
-                butt_disabled=input.IName().strip() == "" 
-                if input.UciDataset() is None:
-                    message=ui.span("No dataset selected", class_="text-center text-warning")
-                    butt_disabled=True
-                else:
-                    try:
-                        d=GetPxyData()
-                        if d is None:
-                            message=ui.span("No dataset chosen yet", class_="text-center text-warning")
-                            butt_disabled=True
-                        else:
-                            d.name=input.IName()
-                            text=size_text(GetData())
-                            if CommittedData() == d:
-                                message=ui.span("Dataset import successful ", text, class_="text-center text-success")
-                            else:
-                                message=ui.span("Dataset import ready ", text, class_="text-center text-primary")
-                                await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
-                    except SilentException:
-                        message=""
-                        butt_disabled=True
+                id = "UciDataset"
+                type = "Select"
+                title = "UCI dataset"
+                field = input.UciDataset()
+                name = input.IName().strip()
+            else:
+                return ui.span("Unknown tab", class_="text-center text-warning")    
+            try:
+                data = GetPxyData()
+                if data is not None:
+                    data.name = name
+            except SilentException as s:
+                raise SilentException(s)
+            except IMPORT_ERRORS as e:
+                ui.update_action_button(id="Commit", label="Commit Import", disabled=True)
+                return ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
 
-                    except Exception as e:  # noqa: BLE001
-                        message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
-                        butt_disabled=True
-            ui.update_action_button(id="Commit", label="Commit Import", disabled=butt_disabled)
-            return message
+            ui.update_action_button(id="Commit", label="Commit Import", disabled=True)
+            if field == "":
+                return ui.span(f"{type} the {title} to enable import", class_="text-center text-warning")
+
+            if data is None:
+                await session.send_custom_message("animate", {"id" : session.ns(id), "animation" : "shakeX", "delay" : 500})
+                return ui.span(f"Select a valid {title} to enable import", class_="text-center text-danger")
+                
+            if name == "":
+                return ui.span("Supply a short-name to allow the import", class_="text-center text-warning")
+
+            ui.update_action_button(id="Commit", label="Commit Import", disabled=False)
+            if CommittedData() is not None and data is not None and data.equals(CommittedData()):
+                return ui.span(f"{title} import successful {size_text(data)}", class_="text-center text-success")
+            else:
+                await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
+                return ui.span(f"{title} import ready", class_="text-center text-primary")
+
+
+        # #### Check ----
+        # @output
+        # @render.ui
+        # @this.record_context
+        # async def Check1():
+        #     if input.Navset() == "OpenML":
+        #         data = openml_preview()
+        #         butt_disabled = data is None or not input.OName().strip()
+        #         message = ui.span("Select a dataset and wait for its preview to enable import" if data is None else f"OpenML import ready {size_text(data)}", class_="text-center text-success")
+        #     elif input.Navset() == "Web based":
+        #         butt_disabled=input.UName().strip() == ""
+        #         if Url().strip() == "":
+        #             message=ui.span("No URL supplied", class_="text-center text-warning")
+        #             butt_disabled=True
+        #         else:
+        #             ok=url_exists(Url())
+        #             if ok is None:
+        #                 butt_disabled=True
+        #                 message=ui.span("No internet connectivity", class_="text-center text-warning")
+        #             elif not ok:
+        #                 message=ui.span("The URL is not valid", class_="text-center text-danger")
+        #                 await session.send_custom_message("animate", {"id" : session.ns("Url"), "animation" : "shakeX", "delay" : 500})
+        #                 butt_disabled=True
+        #             else:
+        #                 try:
+        #                     d=GetPxyData()
+        #                     d.name=Url()
+        #                     text=size_text(GetData())
+        #                     if CommittedData() == d:
+        #                         message=ui.span("Web import successful ", text, class_="text-center text-success")
+        #                     else:
+        #                         message=ui.span("Web import ready ", text, class_="text-center text-primary")
+        #                         await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
+        #                 except SilentException:
+        #                     message=""
+        #                 except IMPORT_ERRORS as e:
+        #                     message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
+        #                     butt_disabled=True
+        #     elif input.Navset() == "File based":
+        #         butt_disabled=input.FName().strip() == ""
+        #         try:
+        #             d=GetPxyData()
+        #             if d is None:
+        #                 message=ui.span("No file supplied yet", class_="text-center text-warning")
+        #                 butt_disabled=True
+        #             else:
+        #                 d.name=input.FName()
+        #                 text=size_text(GetData())
+        #                 if CommittedData() == d:
+        #                     message=ui.span("File import successful ", text, class_="text-center text-success")
+        #                 else:
+        #                     message=ui.span("File import ready ", text, class_="text-center text-primary")
+        #                     await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
+        #         except SilentException:
+        #             message=""
+        #             butt_disabled=True
+        #         except IMPORT_ERRORS as e:
+        #             message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
+        #             butt_disabled=True
+        #     elif input.Navset() == "Dataset based":
+        #         butt_disabled=input.DName().strip() == ""
+        #         if input.Dataset() is None:
+        #             message=ui.span("No dataset selected", class_="text-center text-warning")
+        #             butt_disabled=True
+        #         else:
+        #             try:
+        #                 d=GetPxyData()
+        #                 if d is None:
+        #                     message=ui.span("No dataset chosen yet", class_="text-center text-warning")
+        #                     butt_disabled=True
+        #                 else:
+        #                     d.name=input.DName()
+        #                     text=size_text(GetData())
+        #                     if CommittedData() == d:
+        #                         message=ui.span("Dataset import successful ", text, class_="text-center text-success")
+        #                     else:
+        #                         message=ui.span("Dataset import ready ", text, class_="text-center text-primary")
+        #                         await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
+        #             except SilentException:
+        #                 message=""
+        #                 butt_disabled=True
+
+        #             except IMPORT_ERRORS as e:
+        #                 message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
+        #                 butt_disabled=True
+        #     elif input.Navset() == "UC Irvine":
+        #         butt_disabled=input.IName().strip() == ""
+        #         if input.UciDataset() is None:
+        #             message=ui.span("No dataset selected", class_="text-center text-warning")
+        #             butt_disabled=True
+        #         else:
+        #             try:
+        #                 d=GetPxyData()
+        #                 if d is None:
+        #                     message=ui.span("No dataset chosen yet", class_="text-center text-warning")
+        #                     butt_disabled=True
+        #                 else:
+        #                     d.name=input.IName()
+        #                     text=size_text(GetData())
+        #                     if CommittedData() == d:
+        #                         message=ui.span("UCI Dataset import successful ", text, class_="text-center text-success")
+        #                     else:
+        #                         message=ui.span("UCI Dataset import ready ", text, class_="text-center text-primary")
+        #                         await session.send_custom_message("animate", {"id" : session.ns("Commit"), "animation" : "bounce", "delay" : 500})
+        #             except SilentException:
+        #                 message=""
+        #                 butt_disabled=True
+
+        #             except IMPORT_ERRORS as e:
+        #                 message=ui.span(f"Error ({type(e).__name__}): {e}", class_="text-center text-danger")
+        #                 butt_disabled=True
+        #     ui.update_action_button(id="Commit", label="Commit Import", disabled=butt_disabled)
+        #     return message
 
 
         #### Commit event ----
@@ -1340,18 +1523,9 @@ def instance():
                     if actual is None:
                         req(False)
                     if actual != expected:
-                        raise ValueError(
-                            f"{input_id} restored as {actual!r}, expected "
-                            f"{expected!r}"
-                        )
-                if (
-                    restored_committed_tab == "File based"
-                    and TempFilePath() is None
-                ):
-                    raise FileNotFoundError(
-                        "The previously uploaded temporary file is no longer "
-                        "available"
-                    )
+                        raise ValueError(f"{input_id} restored as {actual!r}, expected {expected!r}")
+                if restored_committed_tab == "File based" and TempFilePath() is None:
+                    raise FileNotFoundError("The previously uploaded temporary file is no longer available")
                 if restored_committed_tab == "OpenML":
                     if not openml_restore_started:
                         OpenMLDownloadTask.invoke(str(input.OpenMLDataset()))
@@ -1365,7 +1539,7 @@ def instance():
                 # values arrive from the browser later. Because the reads above
                 # are reactive dependencies, this function will be retried.
                 return False
-            except Exception as error:
+            except IMPORT_ERRORS as error:
                 this.log.warning(
                     "Could not restore the committed data import: %s",
                     error,
@@ -1402,8 +1576,8 @@ def instance():
     this.server=server
 
     return this
-  
-    
+
+
 if Module.running_directly(name =__name__):
     this=instance()
     this.run()

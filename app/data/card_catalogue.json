@@ -71,7 +71,7 @@
       "module": "data_import",
       "mutable": true,
       "pipeline_compatible": false,
-      "source_hash": "9cf6df895107c7e29a988204cdda79c1e168f08e788cb3aab568826a2b600f5a"
+      "source_hash": "55579c1de2c21e6664c40af5687dca37cf03680813d1fadd0451eb6b52509d02"
     },
     "data_parallel": {
       "description": "Compare observations across several variables as a series of lines.",

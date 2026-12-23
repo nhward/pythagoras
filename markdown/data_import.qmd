@@ -16,14 +16,12 @@ _The Data import card brings a tabular dataset into Pythagoras and establishes t
 
 The active tab determines the source. 
 
- - **File based** uploads a file from the local computer. 
- - **Dataset based** loads an example supplied by a supported Python package. 
- - **Web based** reads a file from a URL. 
- - **UC Irvine** retrieves a selected repository dataset and is unavailable in Shinylive because it requires server-side capabilities.
- _ **OpenML** browses the active dataset catalogue in pages of 100. Click **Load catalogue page**, then search the dataset selector within that page. Each entry shows its ID, name, version, row count and column count. You may also enter an exact dataset ID obtained from the OpenML website. Different versions have different IDs.
-
-Click **Download preview** to retrieve the chosen dataset in the background. Inspect the flip side, give it a short name, then click **Commit Import**. Choosing another ID requires another download; it does not silently commit the old preview. Bookmarks retain the ID and download the committed source again when restored.
-
+ - **File based** uploads a selected file from the local computer. Note that the file is copied away before being read.
+ - **Dataset based** loads an example supplied by Python packages. 
+ - **Web based** reads a file from a supplied URL. 
+ - **OpenML** browses the OpenML dataset catalogue (see [here](https://www.openml.org/search?type=data)). Each entry shows its ID, name, version, row count and column count.
+ - **UC Irvine** browses the UC Irvine repository (see [here](https://archive.ics.uci.edu/datasets)). 
+ 
 File and web imports support CSV, TSV, Excel, Parquet, Feather, JSON, GeoJSON, GeoPackage, GML, KML, NetCDF, GRIB, HDF5, and related formats handled by the underlying readers. Spatial files become GeoPandas data when possible. Multidimensional sources are converted to a data frame when possible.
 
 The card first creates a provisional preview. **Commit Import** makes that preview the application’s current dataset. A new source selection does not replace the downstream dataset until it is committed.

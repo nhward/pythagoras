@@ -355,7 +355,7 @@ def validate_configuration(candidate: Mapping[str, object]) -> None:
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     validate(instance=decoded, schema=schema)
 
-#TODO Temporary
+#TODO Temporary - remove once all json files are translated
 def _migrate_card_names(candidate: dict[str, object]) -> None:
     """Upgrade renamed card identities in an owned configuration copy."""
     for group in candidate.get("layout", []):
@@ -371,7 +371,7 @@ def load_default_configuration() -> dict[str, object]:
     if not isinstance(candidate, dict):
         raise TypeError("The default configuration must be an object")
     validate_configuration(candidate)
-    _migrate_card_names(candidate) #TODO Temporary
+    _migrate_card_names(candidate) #TODO Temporary - remove once all json files are translated
     return candidate
 
 

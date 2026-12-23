@@ -44,7 +44,7 @@ dependencies = [
   "polars==1.44.1",
   "anyio==4.14.2",
   "typing-extensions==4.16.0",
-  "openml==0.15.1",
+  "openml==0.15.2",
   "coverage==7.16.1",
   "pytest-cov==7.1.0",
   "setuptools==84.0.0",

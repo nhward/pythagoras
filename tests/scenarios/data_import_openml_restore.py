@@ -28,14 +28,16 @@ from cards import data_import
 import pandas as pd
 from sklearn.datasets import load_iris
 
-data_import.openml_catalogue = lambda page: pd.DataFrame([
-    {"id": 61, "name": "iris", "version": 1, "rows": 150, "columns": 5}
-])
+data_import.openml_catalogue = lambda: {
+    "61": {"id": 61, "name": "iris", "version": 1, "rows": 150, "columns": 5}
+}
 def download_fixture(dataset_id):
     if str(dataset_id) != "61":
         raise ValueError("Fixture download failed")
     return load_iris(as_frame=True).frame
 
+data_import.cached_openml_catalogue = data_import.openml_catalogue
+data_import.save_openml_catalogue = lambda catalogue: None
 data_import.download_openml = download_fixture
 from cards.data_import import instance
 

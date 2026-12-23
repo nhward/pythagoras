@@ -167,6 +167,7 @@ def recorded_helpers(
         FName=lambda: "file-data",
         DName=lambda: "package-data",
         UName=lambda: "web-data",
+        ReloadML=lambda: 0,
         OpenMLPage=lambda: 1,
         OpenMLDataset=lambda: None,
         OName=lambda: "openml",
@@ -415,7 +416,8 @@ class TestInstance:
             FName=lambda: "",
             DName=dataset_name,
             UName=lambda: "web draft",
-            OpenMLPage=lambda: 1,
+            ReloadML=lambda: 0,
+        OpenMLPage=lambda: 1,
             OpenMLDataset=lambda: None,
             OName=lambda: "openml",
             IName=lambda: "",
@@ -488,7 +490,8 @@ class TestFileHelpers:
             FName=lambda: "local-data",
             DName=lambda: "",
             UName=lambda: "",
-            OpenMLPage=lambda: 1,
+            ReloadML=lambda: 0,
+        OpenMLPage=lambda: 1,
             OpenMLDataset=lambda: None,
             OName=lambda: "openml",
             IName=lambda: "",
@@ -705,32 +708,35 @@ class TestWebKitFileWorkflow:
 
 class TestOpenML:
     @pytest.mark.unit
-    def test_catalogue_is_paged_and_includes_quality_metadata(self, card_module, monkeypatch):
+    def test_catalogue_uses_client_and_preserves_properties(self, card_module, monkeypatch):
         calls = []
-        def get(url, **kwargs):
-            calls.append((url, kwargs))
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
-                "data": {"dataset": [{"did": 61, "name": "iris", "version": 1,
-                    "quality": [{"name": "NumberOfInstances", "value": "150"}]}]}})
-        monkeypatch.setattr(card_module.requests, "get", get)
-        frame = card_module.openml_catalogue(2)
-        assert calls[0][0].endswith("/limit/100/offset/100")
-        assert calls[0][1]["timeout"] == 30
-        assert frame.iloc[0].to_dict() == {"id": 61, "name": "iris", "version": 1, "rows": "150", "columns": "?"}
+        def listing(**kwargs):
+            calls.append(kwargs)
+            return pd.DataFrame([dict(did=61, name="iris", version=1,
+                NumberOfInstances=150, NumberOfFeatures=5, NumberOfClasses=3)])
+        monkeypatch.setattr(card_module.openml.datasets, "list_datasets", listing)
+        catalogue = card_module.openml_catalogue()
+        assert calls == [dict(output_format="dataframe", status="active")]
+        assert catalogue['61']['rows'] == 150
+        assert catalogue['61']['NumberOfClasses'] == 3
 
     @pytest.mark.unit
-    def test_download_pins_id_and_keeps_target(self, card_module, monkeypatch):
-        import sklearn.datasets
-        frame = pd.DataFrame({"feature": [1, 2], "target": ["a", "b"]})
+    @pytest.mark.parametrize('identifier,expected', [('61', 61), ('Fashion-MNIST', 'Fashion-MNIST')])
+    def test_download_preserves_target_and_other_attributes(self, card_module, monkeypatch, identifier, expected):
+        frame = pd.DataFrame({'feature': [1, 2], 'target': ['a', 'b'], 'row_id': [4, 5]})
         calls = []
-        def fetch(**kwargs):
-            calls.append(kwargs)
-            return SimpleNamespace(frame=frame)
-        monkeypatch.setattr(sklearn.datasets, "fetch_openml", fetch)
-        pd.testing.assert_frame_equal(card_module.download_openml("61"), frame)
-        assert calls == [{"data_id": 61, "as_frame": True, "parser": "auto"}]
+        def get_data(**kwargs):
+            assert kwargs == dict(dataset_format='dataframe', target=None,
+                include_row_id=True, include_ignore_attribute=True)
+            return frame, None, [], list(frame.columns)
+        def get_dataset(value, **kwargs):
+            calls.append((value, kwargs))
+            return SimpleNamespace(get_data=get_data)
+        monkeypatch.setattr(card_module.openml.datasets, 'get_dataset', get_dataset)
+        pd.testing.assert_frame_equal(card_module.download_openml(identifier), frame)
+        assert calls == [(expected, dict(download_data=False, error_if_multiple=True))]
         with pytest.raises(ValueError):
-            card_module.download_openml("invalid")
+            card_module.download_openml('0')
 
     @pytest.mark.unit
     def test_openml_bookmark_ui(self, card_module):
@@ -739,7 +745,7 @@ class TestOpenML:
         assert card._restored_configuration_state["last_committed_tab"] == "OpenML"
         html = str(card.front.tagify())
         assert "flowers" in html
-        assert "Download preview" in html
+        assert "Reload catalogue" in html
 
     @pytest.mark.ui
     def test_openml_download_and_commit(self, page: Page, app: ShinyAppProc):
@@ -747,17 +753,15 @@ class TestOpenML:
         page.get_by_role("tab", name="OpenML", exact=True).click()
         commit = page.locator("#data_import-Commit")
         expect(commit).to_be_disabled()
-        page.get_by_role("button", name="Load catalogue page", exact=True).click()
-        expect(page.locator("#data_import-OpenMLStatus")).to_contain_text("Catalogue: 1 datasets")
+        page.get_by_role("button", name="Reload catalogue", exact=True).click()
+        expect(page.locator(".shiny-notification").filter(has_text="Saved 1 OpenML catalogue entries")).to_be_visible()
         page.evaluate("Shiny.setInputValue('data_import-OpenMLDataset', '61', {priority: 'event'})")
-        page.get_by_role("button", name="Download preview", exact=True).click()
         expect(page.locator("#data_import-OpenMLStatus")).to_contain_text("150 rows downloaded")
         expect(commit).to_be_enabled()
         commit.click()
         expect(page.locator("#data_import-Name")).to_contain_text("openml")
         page.evaluate("Shiny.setInputValue('data_import-OpenMLDataset', '62', {priority: 'event'})")
         expect(commit).to_be_disabled()
-        page.get_by_role("button", name="Download preview", exact=True).click()
         expect(page.locator("#data_import-OpenMLStatus")).to_contain_text("Fixture download failed")
         expect(commit).to_be_disabled()
 
@@ -768,3 +772,99 @@ class TestOpenML:
         expect(page.get_by_role("tab", name="OpenML", exact=True)).to_have_attribute("aria-selected", "true")
         expect(page.locator("#data_import-Name")).to_contain_text("restored flowers")
         expect(page.locator("#data_import-OpenMLStatus")).to_contain_text("150 rows downloaded")
+
+class TestArchiveImports:
+    def test_reads_nested_csv_and_ignores_metadata(self, card_module, tmp_path):
+        import zipfile
+
+        archive = tmp_path / 'data.zip'
+        with zipfile.ZipFile(archive, 'w') as target:
+            target.writestr('folder/data.csv', 'x,y\n1,2\n')
+            target.writestr('__MACOSX/._data.csv', 'metadata')
+            target.writestr('README.md', 'description')
+        result = card_module.read_import_file(archive)
+        assert result.to_dict('list') == {'x': [1], 'y': [2]}
+
+    @pytest.mark.parametrize('names', [ ['a.csv', 'b.csv'], ['README.md'], ['../data.csv'] ])
+    def test_rejects_ambiguous_empty_and_unsafe_archives(self, card_module, tmp_path, names):
+        import zipfile
+
+        archive = tmp_path / 'data.zip'
+        with zipfile.ZipFile(archive, 'w') as target:
+            for name in names:
+                target.writestr(name, 'x\n1\n')
+        with pytest.raises(ValueError):
+            card_module.read_import_file(archive)
+
+    def test_reads_shapefile_with_sidecars(self, card_module, tmp_path):
+        import zipfile
+
+        source = tmp_path / 'spatial'
+        source.mkdir()
+        frame = gpd.GeoDataFrame({'value': [1]}, geometry=[Point(1, 2)], crs='EPSG:4326')
+        frame.to_file(source / 'points.shp')
+        archive = tmp_path / 'spatial.zip'
+        with zipfile.ZipFile(archive, 'w') as target:
+            for path in source.iterdir():
+                target.write(path, f'nested/{path.name}')
+        result = card_module.read_import_file(archive.as_uri())
+        assert result.geometry.iloc[0].equals(Point(1, 2))
+        assert result.crs == frame.crs
+
+    def test_programming_errors_are_not_source_errors(self, card_module):
+        assert not isinstance(TypeError('bug'), card_module.IMPORT_ERRORS)
+        assert not isinstance(RuntimeError('bug'), card_module.IMPORT_ERRORS)
+
+class TestOpenMLCache:
+    def test_missing_cache_loads_entire_catalogue_and_then_reuses_json(self, card_module, monkeypatch, tmp_path):
+        cache = tmp_path / 'openml' / 'data_catalogue.json'
+        monkeypatch.setattr(card_module, 'OPENML_CATALOGUE_PATH', cache)
+        calls = []
+        def catalogue():
+            calls.append('all')
+            return {str(i): dict(id=i, name=f'dataset-{i}', version=1, rows=10, columns=2) for i in range(1, 102)}
+        monkeypatch.setattr(card_module, 'openml_catalogue', catalogue)
+        monkeypatch.setattr(card_module.ui, 'notification_show', lambda *a, **kw: 'notice')
+        monkeypatch.setattr(card_module.ui, 'notification_remove', lambda *a: None)
+        monkeypatch.setattr(card_module.ui, 'update_selectize', lambda *a, **kw: None)
+        _, helpers = recorded_helpers(card_module)
+        asyncio.run(helpers['InitialiseOpenMLCatalogue']())
+        assert calls == ['all']
+        assert len(card_module.cached_openml_catalogue()) == 101
+        asyncio.run(helpers['InitialiseOpenMLCatalogue']())
+        assert calls == ['all']
+
+    def test_failed_reload_keeps_previous_cache(self, card_module, monkeypatch, tmp_path):
+        cache = tmp_path / 'data_catalogue.json'
+        monkeypatch.setattr(card_module, 'OPENML_CATALOGUE_PATH', cache)
+        original = {'1': dict(id=1, name='saved', version=1, rows=10, columns=2)}
+        card_module.save_openml_catalogue(original)
+        def fail():
+            raise ValueError('service unavailable')
+        monkeypatch.setattr(card_module, 'openml_catalogue', fail)
+        monkeypatch.setattr(card_module.ui, 'notification_show', lambda *a, **kw: 'notice')
+        monkeypatch.setattr(card_module.ui, 'notification_remove', lambda *a: None)
+        _, helpers = recorded_helpers(card_module)
+        asyncio.run(helpers['ReloadOpenMLCatalogue']())
+        assert card_module.cached_openml_catalogue() == original
+
+class TestOpenMLLabels:
+    def test_labels_use_integer_counts_and_cols(self, card_module):
+        assert card_module.openml_choices({'2': dict(id=2, name='Anneal', version=1.0, rows=898.0, columns=39.0)}) == {
+            '2': '2: Anneal (v1; 898 rows, 39 cols)'}
+
+    def test_selected_dataset_updates_short_name(self, card_module, monkeypatch):
+        catalogue = {'2': dict(id=2, name='Anneal', version=1, rows=898, columns=39)}
+        monkeypatch.setattr(card_module, 'cached_openml_catalogue', lambda: catalogue)
+        monkeypatch.setattr(card_module.ui, 'update_selectize', lambda *a, **kw: None)
+        updates = []
+        monkeypatch.setattr(card_module.ui, 'update_text', lambda name, **kw: updates.append((name, kw['value'])))
+        card, helpers = recorded_helpers(card_module)
+        # Initialise metadata, then supply the selected ID through the captured input namespace.
+        asyncio.run(helpers['InitialiseOpenMLCatalogue']())
+        import inspect
+        inputs = inspect.getclosurevars(helpers['OpenMLName']).nonlocals['input']
+        inputs.OpenMLDataset = lambda: '2'
+        with reactive.isolate():
+            helpers['OpenMLName']()
+        assert updates == [('OName', 'anneal')]
